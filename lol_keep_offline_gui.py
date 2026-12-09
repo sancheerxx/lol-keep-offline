@@ -125,7 +125,6 @@ class Engine:
         self._log = log
         self._on_state = on_state      # 回调：('running'|'waiting'|'stopped', 文案)
         self.availability = "offline"
-        self.voice_safe = False        # True 时只写 availability，完全不碰 lol 字段
         self.stats = {"corrections": 0}
         self._stop = threading.Event()
         self._thread = None
@@ -133,11 +132,10 @@ class Engine:
         self._task = None
 
     # ---- 线程管理 ----
-    def start(self, availability, voice_safe=False):
+    def start(self, availability):
         if self._thread and self._thread.is_alive():
             return False
         self.availability = availability
-        self.voice_safe = voice_safe
         self.stats["corrections"] = 0
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -260,8 +258,6 @@ class Engine:
     def _payload(self, me, availability):
         """只写必要字段。整份 lol 回写会把客户端里其它状态（含语音相关）带回旧值。"""
         payload = {"availability": availability}
-        if self.voice_safe:
-            return payload
         if (me.get("lol") or {}).get("gameStatus") != "outOfGame":
             payload["lol"] = {"gameStatus": "outOfGame"}
         return payload
@@ -291,7 +287,7 @@ class Engine:
         parts = []
         if avail_before != self.availability:
             parts.append(f"状态 {avail_before} → {self.availability}")
-        if not self.voice_safe and status_before != "outOfGame":
+        if status_before != "outOfGame":
             parts.append(f"对局文字 {status_before} → outOfGame")
         if parts:
             self.stats["corrections"] += 1
@@ -318,7 +314,7 @@ class Engine:
                 continue
             failures = 0
             avail_ok = me.get("availability") == self.availability
-            status_ok = self.voice_safe or (me.get("lol") or {}).get("gameStatus") == "outOfGame"
+            status_ok = (me.get("lol") or {}).get("gameStatus") == "outOfGame"
             if avail_ok and status_ok:
                 continue
             await self._correct(http, base, headers, me)
@@ -363,7 +359,7 @@ class Engine:
             elif "lol-chat/v1/me" in uri and isinstance(payload, dict):
                 avail = payload.get("availability")
                 status = (payload.get("lol") or {}).get("gameStatus")
-                if avail == self.availability and (self.voice_safe or status == "outOfGame"):
+                if avail == self.availability and status == "outOfGame":
                     continue
                 now = time.monotonic()
                 if now - last < 0.05:
@@ -403,7 +399,6 @@ class App:
             saved = "offline"
         self.selected = tk.StringVar(value=saved)
         self.auto_start = tk.BooleanVar(value=self.config.get("auto_start", True))
-        self.voice_safe = tk.BooleanVar(value=self.config.get("voice_safe", False))
         self.os_autostart = tk.BooleanVar(value=autostart_enabled())
         self.state = "stopped"
         self._last_idle_check = 0.0
@@ -427,7 +422,6 @@ class App:
         payload = {
             "availability": self.selected.get(),
             "auto_start": bool(self.auto_start.get()),
-            "voice_safe": bool(self.voice_safe.get()),
         }
         try:
             os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
@@ -440,8 +434,8 @@ class App:
     def _build(self):
         self.root.title("LOL 保持离线")
         self.root.configure(bg=BG)
-        self.root.geometry("700x760")
-        self.root.minsize(660, 740)
+        self.root.geometry("700x720")
+        self.root.minsize(660, 700)
 
         ui_font = self._font("Microsoft YaHei UI", 10)
         title_font = self._font("Microsoft YaHei UI", 17, "bold")
@@ -497,12 +491,6 @@ class App:
             activebackground=PANEL, activeforeground=FG, selectcolor=PANEL_HI,
             bd=0, highlightthickness=0, anchor="w")
         self.os_check.pack(anchor="w", pady=(4, 0))
-        self.voice_check = tk.Checkbutton(
-            opts, text="语音优先（只改在线状态，不动对局文字）", variable=self.voice_safe,
-            command=self.on_toggle_voice, bg=PANEL, fg=FG, font=ui_font,
-            activebackground=PANEL, activeforeground=FG, selectcolor=PANEL_HI,
-            bd=0, highlightthickness=0, anchor="w")
-        self.voice_check.pack(anchor="w", pady=(4, 0))
 
         # 操作区
         action = tk.Frame(self.root, bg=BG)
@@ -575,13 +563,6 @@ class App:
         else:
             self.push_log("已关闭自动开始", "dim")
 
-    def on_toggle_voice(self):
-        self.save_config()
-        if self.voice_safe.get():
-            self.push_log("已开启语音优先：只维护在线状态，不再改写对局文字", "dim")
-        else:
-            self.push_log("已关闭语音优先：重新接管「队列中/选人中/游戏中」字样", "dim")
-
     def on_toggle_os_autostart(self):
         want = bool(self.os_autostart.get())
         ok = set_autostart(want)
@@ -594,7 +575,7 @@ class App:
 
     def _start_keep(self, reason=""):
         self.save_config()
-        if not self.engine.start(self.selected.get(), self.voice_safe.get()):
+        if not self.engine.start(self.selected.get()):
             return
         self._user_stopped = False
         self.set_button("running")
