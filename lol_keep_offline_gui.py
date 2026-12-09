@@ -46,8 +46,6 @@ GUARD_ACTIVE = 0.2
 GUARD_IDLE = 1.0
 WS_IDLE_SECONDS = 5
 HTTP_TIMEOUT = aiohttp.ClientTimeout(total=5)
-CLEAR_FIELDS = ("gameMode", "gameQueueType", "gameServer",
-                "spectatorMode", "championId", "skinname")
 EVENTS = (
     "OnJsonApiEvent_lol-gameflow_v1_gameflow-phase",
     "OnJsonApiEvent_lol-chat_v1_me",
@@ -127,6 +125,7 @@ class Engine:
         self._log = log
         self._on_state = on_state      # 回调：('running'|'waiting'|'stopped', 文案)
         self.availability = "offline"
+        self.voice_safe = False        # True 时只写 availability，完全不碰 lol 字段
         self.stats = {"corrections": 0}
         self._stop = threading.Event()
         self._thread = None
@@ -134,10 +133,11 @@ class Engine:
         self._task = None
 
     # ---- 线程管理 ----
-    def start(self, availability):
+    def start(self, availability, voice_safe=False):
         if self._thread and self._thread.is_alive():
             return False
         self.availability = availability
+        self.voice_safe = voice_safe
         self.stats["corrections"] = 0
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -258,14 +258,12 @@ class Engine:
             return -1, repr(exc)
 
     def _payload(self, me, availability):
+        """只写必要字段。整份 lol 回写会把客户端里其它状态（含语音相关）带回旧值。"""
         payload = {"availability": availability}
-        lol = dict(me.get("lol") or {})
-        if lol.get("gameStatus") != "outOfGame":
-            lol["gameStatus"] = "outOfGame"
-            for key in CLEAR_FIELDS:
-                if key in lol:
-                    lol[key] = ""
-        payload["lol"] = lol
+        if self.voice_safe:
+            return payload
+        if (me.get("lol") or {}).get("gameStatus") != "outOfGame":
+            payload["lol"] = {"gameStatus": "outOfGame"}
         return payload
 
     async def _correct(self, http, base, headers, me=None):
@@ -293,7 +291,7 @@ class Engine:
         parts = []
         if avail_before != self.availability:
             parts.append(f"状态 {avail_before} → {self.availability}")
-        if status_before != "outOfGame":
+        if not self.voice_safe and status_before != "outOfGame":
             parts.append(f"对局文字 {status_before} → outOfGame")
         if parts:
             self.stats["corrections"] += 1
@@ -319,8 +317,9 @@ class Engine:
                 await asyncio.sleep(0.5)
                 continue
             failures = 0
-            if (me.get("availability") == self.availability
-                    and (me.get("lol") or {}).get("gameStatus") == "outOfGame"):
+            avail_ok = me.get("availability") == self.availability
+            status_ok = self.voice_safe or (me.get("lol") or {}).get("gameStatus") == "outOfGame"
+            if avail_ok and status_ok:
                 continue
             await self._correct(http, base, headers, me)
 
@@ -362,8 +361,9 @@ class Engine:
                 last = time.monotonic()
 
             elif "lol-chat/v1/me" in uri and isinstance(payload, dict):
-                if (payload.get("availability") == self.availability
-                        and (payload.get("lol") or {}).get("gameStatus") == "outOfGame"):
+                avail = payload.get("availability")
+                status = (payload.get("lol") or {}).get("gameStatus")
+                if avail == self.availability and (self.voice_safe or status == "outOfGame"):
                     continue
                 now = time.monotonic()
                 if now - last < 0.05:
@@ -403,6 +403,7 @@ class App:
             saved = "offline"
         self.selected = tk.StringVar(value=saved)
         self.auto_start = tk.BooleanVar(value=self.config.get("auto_start", True))
+        self.voice_safe = tk.BooleanVar(value=self.config.get("voice_safe", False))
         self.os_autostart = tk.BooleanVar(value=autostart_enabled())
         self.state = "stopped"
         self._last_idle_check = 0.0
@@ -426,6 +427,7 @@ class App:
         payload = {
             "availability": self.selected.get(),
             "auto_start": bool(self.auto_start.get()),
+            "voice_safe": bool(self.voice_safe.get()),
         }
         try:
             os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
@@ -438,8 +440,8 @@ class App:
     def _build(self):
         self.root.title("LOL 保持离线")
         self.root.configure(bg=BG)
-        self.root.geometry("700x720")
-        self.root.minsize(660, 700)
+        self.root.geometry("700x760")
+        self.root.minsize(660, 740)
 
         ui_font = self._font("Microsoft YaHei UI", 10)
         title_font = self._font("Microsoft YaHei UI", 17, "bold")
@@ -495,6 +497,12 @@ class App:
             activebackground=PANEL, activeforeground=FG, selectcolor=PANEL_HI,
             bd=0, highlightthickness=0, anchor="w")
         self.os_check.pack(anchor="w", pady=(4, 0))
+        self.voice_check = tk.Checkbutton(
+            opts, text="语音优先（只改在线状态，不动对局文字）", variable=self.voice_safe,
+            command=self.on_toggle_voice, bg=PANEL, fg=FG, font=ui_font,
+            activebackground=PANEL, activeforeground=FG, selectcolor=PANEL_HI,
+            bd=0, highlightthickness=0, anchor="w")
+        self.voice_check.pack(anchor="w", pady=(4, 0))
 
         # 操作区
         action = tk.Frame(self.root, bg=BG)
@@ -567,6 +575,13 @@ class App:
         else:
             self.push_log("已关闭自动开始", "dim")
 
+    def on_toggle_voice(self):
+        self.save_config()
+        if self.voice_safe.get():
+            self.push_log("已开启语音优先：只维护在线状态，不再改写对局文字", "dim")
+        else:
+            self.push_log("已关闭语音优先：重新接管「队列中/选人中/游戏中」字样", "dim")
+
     def on_toggle_os_autostart(self):
         want = bool(self.os_autostart.get())
         ok = set_autostart(want)
@@ -579,7 +594,7 @@ class App:
 
     def _start_keep(self, reason=""):
         self.save_config()
-        if not self.engine.start(self.selected.get()):
+        if not self.engine.start(self.selected.get(), self.voice_safe.get()):
             return
         self._user_stopped = False
         self.set_button("running")
